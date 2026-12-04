@@ -1,0 +1,4 @@
+bin/
+*.log
+shader-error.txt
+__pycache__/
