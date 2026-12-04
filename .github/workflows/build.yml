@@ -1,0 +1,28 @@
+name: Build VectorBlur for Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x64 executable
+        shell: cmd
+        run: call Build.cmd --no-pause
+      - name: Verify executable and shader
+        shell: pwsh
+        run: |
+          if (!(Test-Path bin/VectorBlur.exe) -or !(Test-Path bin/blur.hlsl)) { throw 'Build output missing' }
+          Get-Item bin/VectorBlur.exe, bin/blur.hlsl | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VectorBlur-Windows-x64
+          path: |
+            bin/VectorBlur.exe
+            bin/blur.hlsl
+          if-no-files-found: error
