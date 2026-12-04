@@ -76,9 +76,9 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
  // Reject exact static blocks before spending GPU time on search.
  if(zero<.006) {outMotion[id.xy]=float4(0,0,0,readL(nowLuma,p));return;}
  int2 guess=int2(coarseMotion.Load(int3(min(id.xy/2,coarseGrid-1),0)).xy);
- [loop] for(int pass=0;pass<2;pass++) {
-  int2 origin=pass==0?int2(0,0):guess;
-  if(pass==1 && all(guess==0)) break;
+ [loop] for(int searchPass=0;searchPass<2;searchPass++) {
+  int2 origin=searchPass==0?int2(0,0):guess;
+  if(searchPass==1 && all(guess==0)) break;
   [loop] for(int y=-3;y<=3;y++) [loop] for(int x=-3;x<=3;x++) {
    int2 q=clamp(origin+int2(x,y),-15,15);float c=cost(p,q);
    if(c<best){best=c;v=q;}
