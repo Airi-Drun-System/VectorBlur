@@ -51,7 +51,8 @@ LRESULT CALLBACK Wnd(HWND h,UINT m,WPARAM w,LPARAM l){
  if(m==WM_HOTKEY){action(UINT(w));return 0;}
  if(m==WM_DISPLAYCHANGE){setEnabled(false);quit=true;return 0;}
  if(m==WM_NCHITTEST && h==overlay)return HTTRANSPARENT;
- if(m==WM_MOUSEACTIVATE && h==overlay)return MA_NOACTIVATE;
+ if(m==WM_MOUSEACTIVATE && h==overlay){setEnabled(false);return MA_NOACTIVATEANDEAT;}
+ if(h==overlay && ((m>=WM_MOUSEFIRST && m<=WM_MOUSELAST && m!=WM_MOUSEMOVE)||m==WM_POINTERDOWN||m==WM_SETFOCUS)){setEnabled(false);return 0;}
  if(m==WM_ERASEBKGND && h==overlay)return 1;
  if(m==WM_CLOSE){quit=true;return 0;}
  if(m==TrayMsg){
@@ -146,8 +147,12 @@ struct Engine{
   slot=1-slot;valid=true;
   D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};ctx->RSSetViewports(1,&vp);ID3D11RenderTargetView* target=rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);ID3D11ShaderResourceView* views[]={current.srv.Get(),nullptr,nullptr,flow.srv.Get()};ctx->PSSetShaderResources(0,4,views);ctx->Draw(3,0);ctx->PSSetShaderResources(0,4,ns);ctx->OMSetRenderTargets(0,nullptr,nullptr);
-  auto hr=swap->Present(0,0);check_hresult(hr);
-  if(!IsWindowVisible(overlay))ShowWindow(overlay,SW_SHOWNOACTIVATE);
+  auto hr=swap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return;check_hresult(hr);
+  if(!IsWindowVisible(overlay)){
+   constexpr LONG_PTR required=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+   if((GetWindowLongPtrW(overlay,GWL_EXSTYLE)&required)!=required){setEnabled(false);log(L"Click-through flags missing; overlay disabled.");return;}
+   if(!SetWindowPos(overlay,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){setEnabled(false);log(L"Overlay presentation failed.");}
+  }
  }
 };
 }
@@ -160,8 +165,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
   WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=Wnd;cls.lpszClassName=L"VectorBlurWindow";cls.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&cls);
   control=CreateWindowExW(WS_EX_TOOLWINDOW,cls.lpszClassName,L"VectorBlur controls",WS_POPUP,0,0,1,1,nullptr,nullptr,instance,nullptr);
   POINT pt{0,0};auto monitor=MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY);MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(monitor,&mi);RECT r=mi.rcMonitor;
-  overlay=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,cls.lpszClassName,L"VectorBlur overlay",WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,nullptr);
+  overlay=CreateWindowExW(WS_EX_TOPMOST|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,cls.lpszClassName,L"VectorBlur overlay",WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,nullptr);
   if(!overlay||!control)throw std::runtime_error("Window creation failed");
+  // Layered + transparent is required for cross-process mouse passthrough.
+  if(!SetLayeredWindowAttributes(overlay,0,255,LWA_ALPHA))throw std::runtime_error("Cannot initialize click-through overlay");
   // Avoid recursive capture of our own preview. Fail closed if unavailable.
   if(!SetWindowDisplayAffinity(overlay,WDA_EXCLUDEFROMCAPTURE))throw std::runtime_error("Overlay exclusion unavailable; effect not started");DWORD affinity=0;if(!GetWindowDisplayAffinity(overlay,&affinity)||affinity!=WDA_EXCLUDEFROMCAPTURE)throw std::runtime_error("Overlay exclusion not confirmed");
   if(!RegisterHotKey(control,Toggle,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F9)||!RegisterHotKey(control,Quit,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F10))throw std::runtime_error("Emergency hotkeys unavailable; effect not started");
