@@ -14,6 +14,17 @@ jobs:
       - name: Build x64 executable
         shell: cmd
         run: call Build.cmd --no-pause
+      - name: Compile every HLSL shader (SM5)
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
+          $fxc = Get-ChildItem (Join-Path $sdk '*\x64\fxc.exe') | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc.exe not found' }
+          $shaders = @{ Downsample='cs_5_0'; Pyramid='cs_5_0'; Coarse='cs_5_0'; Estimate='cs_5_0'; Fullscreen='vs_5_0'; Composite='ps_5_0' }
+          foreach ($entry in $shaders.Keys) {
+            & $fxc.FullName /nologo /T $shaders[$entry] /E $entry /O3 /Fo "bin/$entry.cso" "src/blur.hlsl"
+            if ($LASTEXITCODE -ne 0) { throw "Shader compilation failed: $entry" }
+          }
       - name: Verify executable and shader
         shell: pwsh
         run: |
