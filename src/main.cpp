@@ -74,7 +74,7 @@ struct Engine{
  ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;ComPtr<IDXGISwapChain1> swap;HANDLE frameReady=nullptr;ComPtr<ID3D11RenderTargetView> rtv;
  ComPtr<ID3D11ComputeShader> down,pyramid,coarse,estimate;ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;
  ComPtr<ID3D11Buffer> cb;ComPtr<ID3D11SamplerState> sampler;
- Tex current,gray[2],small[2],coarseFlow,flow;UINT w=0,h=0,lw=0,lh=0,gw=0,gh=0,cw=0,ch=0,cgw=0,cgh=0;int slot=0;bool valid=false;
+ Tex current,gray[2],coarseLuma[2],coarseFlow,flow;UINT w=0,h=0,lw=0,lh=0,gw=0,gh=0,cw=0,ch=0,cgw=0,cgh=0;int slot=0;bool valid=false;
  IDirect3DDevice rt{nullptr};GraphicsCaptureItem item{nullptr};Direct3D11CaptureFramePool pool{nullptr};GraphicsCaptureSession session{nullptr};
  Clock::time_point last{};int64_t lastStamp=0;
  ComPtr<ID3DBlob> compile(char const* entry,char const* target){
@@ -103,12 +103,12 @@ struct Engine{
   a=compile("Composite","ps_5_0");check_hresult(dev->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ps));
   D3D11_BUFFER_DESC b{};b.ByteWidth=sizeof(Params);b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;check_hresult(dev->CreateBuffer(&b,nullptr,&cb));
   D3D11_SAMPLER_DESC s{};s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;s.MaxAnisotropy=1;s.MaxLOD=D3D11_FLOAT32_MAX;s.ComparisonFunc=D3D11_COMPARISON_NEVER;check_hresult(dev->CreateSamplerState(&s,&sampler));
-  current=texture(w,h,DXGI_FORMAT_B8G8R8A8_UNORM,false);gray[0]=texture(lw,lh,DXGI_FORMAT_R32_FLOAT,true);gray[1]=texture(lw,lh,DXGI_FORMAT_R32_FLOAT,true);flow=texture(gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,true);small[0]=texture(cw,ch,DXGI_FORMAT_R32_FLOAT,true);small[1]=texture(cw,ch,DXGI_FORMAT_R32_FLOAT,true);coarseFlow=texture(cgw,cgh,DXGI_FORMAT_R32G32B32A32_FLOAT,true);
+  current=texture(w,h,DXGI_FORMAT_B8G8R8A8_UNORM,false);gray[0]=texture(lw,lh,DXGI_FORMAT_R32_FLOAT,true);gray[1]=texture(lw,lh,DXGI_FORMAT_R32_FLOAT,true);flow=texture(gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,true);coarseLuma[0]=texture(cw,ch,DXGI_FORMAT_R32_FLOAT,true);coarseLuma[1]=texture(cw,ch,DXGI_FORMAT_R32_FLOAT,true);coarseFlow=texture(cgw,cgh,DXGI_FORMAT_R32G32B32A32_FLOAT,true);
   com_ptr<::IInspectable> obj;check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dx.Get(),obj.put()));rt=obj.as<IDirect3DDevice>();
  }
  void startCapture(){
   if(session)return;valid=false;lastStamp=0;
-  pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rt,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,item.Size());session=pool.CreateCaptureSession();
+  pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rt,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,item.Size());session=pool.CreateCaptureSession(item);
   // Capture API retains the OS indicator and respects protected content.
   if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",L"IsCursorCaptureEnabled")) session.IsCursorCaptureEnabled(false);
   session.StartCapture();last=Clock::now();
@@ -137,9 +137,9 @@ struct Engine{
   ID3D11ShaderResourceView* ns[7]={};ID3D11UnorderedAccessView* nu[2]={};
   ID3D11ShaderResourceView* a[]={current.srv.Get()};ID3D11UnorderedAccessView* u[]={gray[slot].uav.Get()};
   ctx->CSSetShader(down.Get(),nullptr,0);ctx->CSSetShaderResources(0,1,a);ctx->CSSetUnorderedAccessViews(0,1,u,nullptr);ctx->Dispatch((lw+7)/8,(lh+7)/8,1);ctx->CSSetUnorderedAccessViews(0,2,nu,nullptr);ctx->CSSetShaderResources(0,7,ns);
-  ID3D11ShaderResourceView* l[]={gray[slot].srv.Get()};ID3D11UnorderedAccessView* pu[]={small[slot].uav.Get()};
+  ID3D11ShaderResourceView* l[]={gray[slot].srv.Get()};ID3D11UnorderedAccessView* pu[]={coarseLuma[slot].uav.Get()};
   ctx->CSSetShader(pyramid.Get(),nullptr,0);ctx->CSSetShaderResources(1,1,l);ctx->CSSetUnorderedAccessViews(0,1,pu,nullptr);ctx->Dispatch((cw+7)/8,(ch+7)/8,1);ctx->CSSetUnorderedAccessViews(0,2,nu,nullptr);ctx->CSSetShaderResources(0,7,ns);
-  ID3D11ShaderResourceView* cs[]={small[slot].srv.Get(),small[1-slot].srv.Get()};ID3D11UnorderedAccessView* cu[]={nullptr,coarseFlow.uav.Get()};
+  ID3D11ShaderResourceView* cs[]={coarseLuma[slot].srv.Get(),coarseLuma[1-slot].srv.Get()};ID3D11UnorderedAccessView* cu[]={nullptr,coarseFlow.uav.Get()};
   ctx->CSSetShader(coarse.Get(),nullptr,0);ctx->CSSetShaderResources(4,2,cs);ctx->CSSetUnorderedAccessViews(0,2,cu,nullptr);ctx->Dispatch((cgw+7)/8,(cgh+7)/8,1);ctx->CSSetUnorderedAccessViews(0,2,nu,nullptr);ctx->CSSetShaderResources(0,7,ns);
   ID3D11ShaderResourceView* g[]={nullptr,gray[slot].srv.Get(),gray[1-slot].srv.Get(),nullptr,nullptr,nullptr,coarseFlow.srv.Get()};ID3D11UnorderedAccessView* m[]={nullptr,flow.uav.Get()};
   ctx->CSSetShader(estimate.Get(),nullptr,0);ctx->CSSetShaderResources(0,7,g);ctx->CSSetUnorderedAccessViews(0,2,m,nullptr);ctx->Dispatch((gw+7)/8,(gh+7)/8,1);ctx->CSSetUnorderedAccessViews(0,2,nu,nullptr);ctx->CSSetShaderResources(0,7,ns);
