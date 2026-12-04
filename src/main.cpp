@@ -23,6 +23,7 @@
 #include <fstream>
 #include <filesystem>
 #include <cmath>
+#include <memory>
 using Microsoft::WRL::ComPtr;
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -35,6 +36,13 @@ constexpr UINT TrayMsg=WM_APP+10, TrayID=1;
 HWND overlay=nullptr, control=nullptr;
 bool quit=false, enabled=false, resetHistory=true, quality=false;
 int angle=180;
+UINT refreshHz=60;
+// Newer Windows capture sessions can otherwise throttle high-refresh displays.
+template<class T> auto fastCapture(T const& s,int) -> decltype(s.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{0}),bool()) {
+ if(!winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval"))return false;
+ try{s.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{0});return true;}catch(...){return false;}
+}
+template<class T> bool fastCapture(T const&,long){return false;}
 NOTIFYICONDATAW tray{};
 std::wstring status=L"VectorBlur — выключен";
 std::filesystem::path folder;
@@ -45,7 +53,7 @@ void action(UINT id){
  switch(id){case Toggle:setEnabled(!enabled);break;case Quit:quit=true;break;
  case Less:angle=std::max(0,angle-30);break;case More:angle=std::min(360,angle+30);break;
  case Quality:quality=!quality;break;}
- if(id==Less||id==More||id==Quality)tip((enabled?L"VectorBlur — ":L"VectorBlur (выкл.) — ")+std::to_wstring(angle)+(quality?L"°, 11 выборок":L"°, 7 выборок"));
+ if(id==Less||id==More||id==Quality)tip((enabled?L"VectorBlur — ":L"VectorBlur (выкл.) — ")+std::to_wstring(angle)+(quality?L"°, высокое качество":L"°, быстрый режим"));
 }
 LRESULT CALLBACK Wnd(HWND h,UINT m,WPARAM w,LPARAM l){
  if(m==WM_HOTKEY){action(UINT(w));return 0;}
@@ -77,7 +85,18 @@ struct Engine{
  ComPtr<ID3D11Buffer> cb;ComPtr<ID3D11SamplerState> sampler;
  Tex current,gray[2],coarseLuma[2],coarseFlow,flow;UINT w=0,h=0,lw=0,lh=0,gw=0,gh=0,cw=0,ch=0,cgw=0,cgh=0;int slot=0;bool valid=false;
  IDirect3DDevice rt{nullptr};GraphicsCaptureItem item{nullptr};Direct3D11CaptureFramePool pool{nullptr};GraphicsCaptureSession session{nullptr};
- Clock::time_point last{};int64_t lastStamp=0;
+ Clock::time_point last{},statsStart{};int64_t lastStamp=0;
+ std::shared_ptr<void> arrival;winrt::event_token arrivalToken{};bool subscribed=false,waitingForPresent=false,readyCredit=false;
+ unsigned captured=0,presented=0,discarded=0,busy=0;double cpuMs=0;
+ void report(){auto now=Clock::now();double seconds=std::chrono::duration<double>(now-statsStart).count();if(!session||seconds<2.0)return;
+  auto cap=unsigned(captured/seconds+.5),out=unsigned(presented/seconds+.5);
+  auto info=L"Capture "+std::to_wstring(cap)+L" fps; Present "+std::to_wstring(out)+L" fps; display "+std::to_wstring(refreshHz)+L" Hz; stale "+std::to_wstring(discarded)+L"; busy "+std::to_wstring(busy)+L"; CPU submit avg "+std::to_wstring(cpuMs/std::max(1u,presented))+L" ms";
+  log(info);tip(L"VectorBlur | Захват "+std::to_wstring(cap)+L" / вывод "+std::to_wstring(out)+L" FPS | "+std::to_wstring(angle)+L"°");statsStart=now;captured=presented=discarded=busy=0;cpuMs=0;
+ }
+ void waitForWork(){HANDLE h=nullptr;bool waiting=waitingForPresent&&frameReady;if(enabled&&angle>0){if(waiting)h=frameReady;else if(arrival)h=arrival.get();}
+  DWORD result=MsgWaitForMultipleObjectsEx(h?1:0,h?&h:nullptr,h?100:50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+  if(waiting&&h&&result==WAIT_OBJECT_0){readyCredit=true;waitingForPresent=false;}
+ }
  ComPtr<ID3DBlob> compile(char const* entry,char const* target){
   ComPtr<ID3DBlob>b,e;auto hr=D3DCompileFromFile((folder/L"blur.hlsl").c_str(),nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,entry,target,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,&e);
   if(FAILED(hr)){if(e){std::ofstream f(folder/L"shader-error.txt");f.write((char*)e->GetBufferPointer(),e->GetBufferSize());}check_hresult(hr);}return b;
@@ -88,6 +107,7 @@ struct Engine{
   if(level<D3D_FEATURE_LEVEL_11_0)throw std::runtime_error("Direct3D feature level 11 required");
   auto interop=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
   check_hresult(interop->CreateForMonitor(monitor,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+  MONITORINFOEXW mi{};mi.cbSize=sizeof(mi);DEVMODEW mode{};mode.dmSize=sizeof(mode);if(GetMonitorInfoW(monitor,reinterpret_cast<MONITORINFO*>(&mi))&&EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmDisplayFrequency>1)refreshHz=mode.dmDisplayFrequency;
   w=item.Size().Width;h=item.Size().Height;if(!w||!h||w!=UINT(rect.right-rect.left)||h!=UINT(rect.bottom-rect.top))throw std::runtime_error("Monitor dimensions changed");
   lw=(w+3)/4;lh=(h+3)/4;gw=(w+15)/16;gh=(h+15)/16;cw=(lw+3)/4;ch=(lh+3)/4;cgw=(gw+1)/2;cgh=(gh+1)/2;
   ComPtr<IDXGIDevice> dx;check_hresult(dev.As(&dx));ComPtr<IDXGIAdapter> ad;check_hresult(dx->GetAdapter(&ad));ComPtr<IDXGIFactory2> f;check_hresult(ad->GetParent(IID_PPV_ARGS(&f)));
@@ -112,19 +132,24 @@ struct Engine{
   pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rt,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,item.Size());session=pool.CreateCaptureSession(item);
   // Capture API retains the OS indicator and respects protected content.
   if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession",L"IsCursorCaptureEnabled")) session.IsCursorCaptureEnabled(false);
-  session.StartCapture();last=Clock::now();
+  bool fast=fastCapture(session,0);log(L"Display "+std::to_wstring(w)+L"x"+std::to_wstring(h)+L" @ "+std::to_wstring(refreshHz)+L" Hz; unrestricted WGC interval: "+(fast?L"yes":L"unavailable"));
+  arrival=std::shared_ptr<void>(CreateEventW(nullptr,FALSE,FALSE,nullptr),[](void* h){if(h)CloseHandle(h);});if(!arrival)throw std::runtime_error("Capture notification event failed");
+  auto signal=arrival;arrivalToken=pool.FrameArrived([signal](auto const&,auto const&){SetEvent(signal.get());});subscribed=true;
+  session.StartCapture();last=statsStart=Clock::now();captured=presented=discarded=busy=0;cpuMs=0;waitingForPresent=false;readyCredit=false;
  }
- void stopCapture(){if(session){session.Close();session=nullptr;}if(pool){pool.Close();pool=nullptr;}valid=false;lastStamp=0;}
+ void stopCapture(){if(pool&&subscribed){pool.FrameArrived(arrivalToken);subscribed=false;}if(session){session.Close();session=nullptr;}if(pool){pool.Close();pool=nullptr;}arrival.reset();waitingForPresent=false;readyCredit=false;valid=false;lastStamp=0;}
  void stop(){stopCapture();if(ctx){ctx->ClearState();ctx->Flush();}if(frameReady){CloseHandle(frameReady);frameReady=nullptr;}}
  void frame(){
   if(!enabled || angle==0){if(session)stopCapture();if(IsWindowVisible(overlay))ShowWindow(overlay,SW_HIDE);return;}
   if(!session)startCapture();
   if(resetHistory){valid=false;lastStamp=0;resetHistory=false;}
+  report();
+  // Wait for the swapchain before consuming a captured frame. Keep the readiness credit if the capture queue is empty.
+  if(frameReady && IsWindowVisible(overlay) && !readyCredit){if(WaitForSingleObject(frameReady,0)!=WAIT_OBJECT_0){waitingForPresent=true;return;}readyCredit=true;}waitingForPresent=false;
   // Drain queue to latest frame only; never build a backlog of old frames.
   auto fr=pool.TryGetNextFrame();if(!fr){if(Clock::now()-last>std::chrono::milliseconds(200)){ShowWindow(overlay,SW_HIDE);valid=false;lastStamp=0;}return;}
-  for(int n=0;n<3;n++){auto next=pool.TryGetNextFrame();if(!next)break;fr.Close();fr=next;}
-  last=Clock::now();
-  if(frameReady && IsWindowVisible(overlay) && WaitForSingleObject(frameReady,0)!=WAIT_OBJECT_0){fr.Close();return;}
+  ++captured;for(int n=0;n<3;n++){auto next=pool.TryGetNextFrame();if(!next)break;fr.Close();fr=next;++captured;++discarded;}
+  last=Clock::now();auto workStart=last;
   if(!enabled || angle==0){fr.Close();ShowWindow(overlay,SW_HIDE);valid=false;lastStamp=0;return;}
   if(fr.ContentSize().Width!=int(w)||fr.ContentSize().Height!=int(h)){fr.Close();setEnabled(false);quit=true;return;}
   auto surface=fr.Surface();auto access=surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();ComPtr<ID3D11Texture2D> source;check_hresult(access->GetInterface(IID_PPV_ARGS(&source)));
@@ -132,7 +157,7 @@ struct Engine{
   int64_t stamp=fr.SystemRelativeTime().count();float dt=lastStamp?float(stamp-lastStamp)/10000000.f:1.f/60;lastStamp=stamp;
   bool useHistory=valid&&dt>0.001f&&dt<0.12f;
   ctx->CopyResource(current.t.Get(),source.Get());fr.Close();
-  Params p{w,h,lw,lh,gw,gh,float(angle)/360.f,quality?36.f:24.f,1.f,quality?11u:7u,useHistory?1u:0u,0,cw,ch,cgw,cgh};
+  Params p{w,h,lw,lh,gw,gh,float(angle)/360.f,quality?36.f:24.f, std::min(1.0f,(1.0f/float(refreshHz))/std::max(dt,.001f)),quality?9u:5u,useHistory?1u:0u,0,cw,ch,cgw,cgh};
   ctx->UpdateSubresource(cb.Get(),0,nullptr,&p,0,0);
   ID3D11Buffer* c=cb.Get();ctx->CSSetConstantBuffers(0,1,&c);ctx->PSSetConstantBuffers(0,1,&c);
   ID3D11ShaderResourceView* ns[7]={};ID3D11UnorderedAccessView* nu[2]={};
@@ -147,7 +172,7 @@ struct Engine{
   slot=1-slot;valid=true;
   D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};ctx->RSSetViewports(1,&vp);ID3D11RenderTargetView* target=rtv.Get();ctx->OMSetRenderTargets(1,&target,nullptr);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);ID3D11ShaderResourceView* views[]={current.srv.Get(),nullptr,nullptr,flow.srv.Get()};ctx->PSSetShaderResources(0,4,views);ctx->Draw(3,0);ctx->PSSetShaderResources(0,4,ns);ctx->OMSetRenderTargets(0,nullptr,nullptr);
-  auto hr=swap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return;check_hresult(hr);
+  auto hr=swap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);readyCredit=false;if(hr==DXGI_ERROR_WAS_STILL_DRAWING){++busy;return;}check_hresult(hr);++presented;cpuMs+=std::chrono::duration<double,std::milli>(Clock::now()-workStart).count();
   if(!IsWindowVisible(overlay)){
    constexpr LONG_PTR required=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
    if((GetWindowLongPtrW(overlay,GWL_EXSTYLE)&required)!=required){setEnabled(false);log(L"Click-through flags missing; overlay disabled.");return;}
@@ -176,7 +201,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
   tray.cbSize=sizeof(tray);tray.hWnd=control;tray.uID=TrayID;tray.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;tray.uCallbackMessage=TrayMsg;tray.hIcon=LoadIconW(nullptr,IDI_APPLICATION);wcsncpy_s(tray.szTip,L"VectorBlur — выключен",_TRUNCATE);trayAdded=Shell_NotifyIconW(NIM_ADD,&tray)!=FALSE;
   engine.init(monitor,r);log(L"Initialized; disabled until Ctrl+Alt+F9. Ctrl+Alt+F10 exits.");
   // Initial status is OFF. No startup registration or injection.
-  while(!quit){MSG msg{};while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){if(msg.message==WM_QUIT)quit=true;TranslateMessage(&msg);DispatchMessageW(&msg);}if(quit)break;engine.frame();MsgWaitForMultipleObjectsEx(0,nullptr,enabled&&angle>0?1:50,QS_ALLINPUT,MWMO_INPUTAVAILABLE);}
+  while(!quit){MSG msg{};while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){if(msg.message==WM_QUIT)quit=true;TranslateMessage(&msg);DispatchMessageW(&msg);}if(quit)break;engine.frame();engine.waitForWork();}
  }catch(hresult_error const& e){if(overlay)ShowWindow(overlay,SW_HIDE);log(e.message().c_str());MessageBoxW(nullptr,e.message().c_str(),L"VectorBlur — ошибка DirectX/Windows",MB_ICONERROR);rc=1;}
  catch(std::exception const& e){if(overlay)ShowWindow(overlay,SW_HIDE);std::string a=e.what();std::wstring s(a.begin(),a.end());log(s);MessageBoxW(nullptr,s.c_str(),L"VectorBlur",MB_ICONERROR);rc=1;}
  try{engine.stop();}catch(...){}if(trayAdded)Shell_NotifyIconW(NIM_DELETE,&tray);if(control){for(UINT i=1;i<=5;i++)UnregisterHotKey(control,i);DestroyWindow(control);}if(overlay)DestroyWindow(overlay);return rc;
