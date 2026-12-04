@@ -49,9 +49,21 @@ void Coarse(uint3 id : SV_DispatchThreadID) {
  int2 p=min(int2(id.xy)*2+1,int2(coarseSize)-1),v=0;
  float best=coarseCost(p,v);
  if(best>.0015) {
-  [loop] for(int y=-4;y<=4;y++) [loop] for(int x=-4;x<=4;x++) {
-   int2 q=int2(x,y);float c=coarseCost(p,q);
-   if(c<best){best=c;v=q;}
+  if(taps>5) {
+   [loop] for(int y=-4;y<=4;y++) [loop] for(int x=-4;x<=4;x++) {
+    int2 q=int2(x,y);float e=coarseCost(p,q);
+    if(e<best){best=e;v=q;}
+   }
+  } else {
+   // Multi-step search: 27 candidates rather than 81.
+   [loop] for(int stride=4;stride>=1;stride/=2) {
+    int2 origin=v;
+    [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++) {
+     int2 q=clamp(origin+int2(x,y)*stride,-4,4);
+     float e=coarseCost(p,q);
+     if(e<best){best=e;v=q;}
+    }
+   }
   }
  }
  outMotion[id.xy]=float4(float2(v)*4,0,0);
@@ -79,9 +91,22 @@ void Estimate(uint3 id : SV_DispatchThreadID) {
  [loop] for(int searchPass=0;searchPass<2;searchPass++) {
   int2 origin=searchPass==0?int2(0,0):guess;
   if(searchPass==1 && all(guess==0)) break;
-  [loop] for(int y=-3;y<=3;y++) [loop] for(int x=-3;x<=3;x++) {
-   int2 q=clamp(origin+int2(x,y),-15,15);float c=cost(p,q);
-   if(c<best){best=c;v=q;}
+  if(taps>5) {
+   [loop] for(int y=-3;y<=3;y++) [loop] for(int x=-3;x<=3;x++) {
+    int2 q=clamp(origin+int2(x,y),-15,15);float e=cost(p,q);
+    if(e<best){best=e;v=q;}
+   }
+  } else {
+   // Refine each prediction separately, then keep the best match.
+   int2 localBest=clamp(origin,-15,15);float localError=cost(p,localBest);
+   [loop] for(int stride=2;stride>=1;stride/=2) {
+    int2 middle=localBest;
+    [unroll] for(int y=-1;y<=1;y++) [unroll] for(int x=-1;x<=1;x++) {
+     int2 q=clamp(middle+int2(x,y)*stride,-15,15);float e=cost(p,q);
+     if(e<localError){localError=e;localBest=q;}
+    }
+   }
+   if(localError<best){best=localError;v=localBest;}
   }
  }
  // No persistent history or temporal colour blending. Reject unreliable matches.
